@@ -37,16 +37,19 @@ function checkedRows(result, label) {
 }
 
 async function sync(page) {
-  const listRequest = number => waitFor(page, 'question-service', body => {
+  let firstInput;
+  const firstRequest = waitFor(page, 'question-service', body => {
     const input = body.params?.[0];
-    return body.method === 'list' && input?.kind === 'public' && input.pageNo === number;
+    if (body.method !== 'list' || input?.kind !== 'public' || input.pageNo !== 1) return false;
+    firstInput = input;
+    return true;
   });
 
   const [boxResult, user, pinsResult, first] = await Promise.all([
     waitFor(page, 'DCloud-clientDB', body => body.command?.$db?.[0]?.$param?.[0] === 'ask_box_info'),
     waitFor(page, 'box_web', body => body.type === 'get_user_info'),
     waitFor(page, 'question-service', body => body.method === 'getPins'),
-    listRequest(1),
+    firstRequest,
     page.goto('https://qntwx.cn/' + encodeURIComponent(urlCode))
   ]);
   const box = checkedRows(boxResult, 'Box')[0];
@@ -55,16 +58,33 @@ async function sync(page) {
     throw new Error('The response does not belong to the requested box');
   }
 
+  // Use the read methods already loaded by the public page, with its normal client configuration.
+  const service = await page.evaluateHandle(() => {
+    const modules = window.webpackJsonp;
+    if (!modules?.push) throw new Error('Original site client was not loaded');
+    const id = 'qntwx-snapshot-reader';
+    let reader;
+    modules.push([[id], {
+      [id]: (_module, _exports, require) => {
+        reader = Object.values(require.c).map(module => module.exports).find(exports =>
+          typeof exports?.getDetail === 'function' && typeof exports?.getPins === 'function' &&
+          typeof exports?.getBoxUser === 'function' && typeof exports?.list === 'function'
+        );
+      }
+    }, [[id]]]);
+    if (!reader) throw new Error('Original site public question reader was not loaded');
+    return reader;
+  });
+
   const pinned = checkedRows(pinsResult, 'Pinned questions');
   const questions = [...checkedRows(first, 'Page 1')];
   const total = first.total;
   if (!Number.isSafeInteger(total) || total < 0) throw new Error('Invalid question count');
   for (let number = 2, more = first.hasMore; more; number++) {
     if (number > 400) throw new Error('Too many question pages');
-    const [result] = await Promise.all([
-      listRequest(number),
-      page.getByText('下一页', { exact: true }).click()
-    ]);
+    const result = await service.evaluate((client, input) => client.list(input), {
+      ...firstInput, pageNo: number
+    });
     const rows = checkedRows(result, 'Page ' + number);
     if (result.total !== total || rows.length === 0) {
       throw new Error('Question list changed during synchronization');
@@ -83,55 +103,22 @@ async function sync(page) {
   }
 
   const details = new Map();
-  const home = 'https://qntwx.cn/' + encodeURIComponent(urlCode);
-  for (const row of [...pinned, ...questions]) {
-    if (details.has(row._id) || row.chat_list_complete === true) continue;
-    const detail = await retryTimeout('Question detail', async () => {
-      const detailPage = await page.context().newPage();
-      try {
-        await Promise.all([
-          waitFor(detailPage, 'box_web', body => body.type === 'get_user_info'),
-          detailPage.goto(home + '?sync=' + encodeURIComponent(row._id))
-        ]);
-        await detailPage.locator('.question_item').first().waitFor({ timeout: 15000 });
-
-        const number = pinned.some(pin => pin._id === row._id)
-          ? 1 : Math.floor(questions.indexOf(row) / first.data.length) + 1;
-        if (number > 1) {
-          const [result] = await Promise.all([
-            waitFor(detailPage, 'question-service', body => body.method === 'list' &&
-              body.params?.[0]?.pageNo === number),
-            detailPage.getByText(String(number), { exact: true }).last().click()
-          ]);
-          if (!checkedRows(result, 'Detail list').some(question => question._id === row._id)) {
-            throw new Error('Question moved to another page during synchronization');
-          }
-        }
-
-        await detailPage.getByText(user.user_name, { exact: true }).first().waitFor();
-        const position = await detailPage.waitForFunction(question => {
-          const normalize = text => text.replace(/[\s\u200B-\u200D\uFEFF]/g, '');
-          const titles = [...document.querySelectorAll('.question_item .question')];
-          return titles.findIndex(title => normalize(title.textContent) === normalize(question)) + 1;
-        }, row.question, { timeout: 12000 });
-        const index = await position.jsonValue() - 1;
-        await position.dispose();
-        const [result] = await Promise.all([
-          waitFor(detailPage, 'question-service', body => body.method === 'getDetail'),
-          detailPage.locator('.question_item').nth(index).dispatchEvent('click')
-        ]);
-        const detail = result.data;
-        if ((result.errCode && result.errCode !== '0') || detail?._id !== row._id ||
-            detail.user_id !== box.user_id || detail.is_public_reply !== true ||
-            !Array.isArray(detail.chat_list) || detail.chat_list.length !== detail.chat_count) {
-          throw new Error('A public question did not return a complete conversation');
-        }
-        return detail;
-      } finally {
-        await detailPage.close();
+  try {
+    for (const row of [...pinned, ...questions]) {
+      if (details.has(row._id) || row.chat_list_complete === true) continue;
+      const result = await service.evaluate((client, input) => client.getDetail(input), {
+        questionId: row._id, ownerId: box.user_id, publicOnly: true
+      });
+      const detail = result.data;
+      if (detail?._id !== row._id || detail.user_id !== box.user_id ||
+          detail.is_public_reply !== true || !Array.isArray(detail.chat_list) ||
+          detail.chat_list.length !== detail.chat_count) {
+        throw new Error('A public question did not return a complete conversation');
       }
-    });
-    details.set(row._id, detail);
+      details.set(row._id, detail);
+    }
+  } finally {
+    await service.dispose();
   }
   console.log('Verified %d complete conversations', details.size);
   const projectQuestion = row => {
@@ -180,4 +167,6 @@ await retryTimeout('Browser synchronization', async () => {
     await browser.close();
   }
 });
+
+
 
