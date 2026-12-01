@@ -516,6 +516,7 @@ async function queryCollection(collection, stages) {
 
 /* ---------- app state ---------- */
 var URL_CODE = (new URLSearchParams(location.search)).get("url_code") || "SLPC5S";
+var IS_FREY_BOX = URL_CODE === "SLPC5S" || URL_CODE.toLowerCase() === "frey0519";
 var state = { box: null, user: null, page: 0, size: 6, list: [], listFull: [], total: 0, loading: false, auto: true, updatedAt: 0, usingSnapshot: false, snapshot: null, files: {}, stats: { answered: 0, words: 0 }, dataReady: false };
 var $ = function (id) { return document.getElementById(id); };
 
@@ -647,10 +648,24 @@ async function loadLive() {
   await loadFiles();
   state.updatedAt = Date.now();
 }
-async function loadSnapshotData() {
-  var res = await fetch("data.json", { cache: "no-store" });
+async function fetchSnapshot(url) {
+  var res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error("数据加载失败");
-  state.snapshot = await res.json();
+  var data = await res.json();
+  if (!data.box || !Array.isArray(data.questions)) throw new Error("快照格式无效");
+  return data;
+}
+async function loadSnapshotData() {
+  if (IS_FREY_BOX) {
+    try {
+      state.snapshot = await fetchSnapshot("https://raw.githubusercontent.com/freytesla/qntwx-skin/main/data.json");
+    } catch (err) {
+      console.warn("无法读取最新快照，尝试站点备份", err);
+      state.snapshot = await fetchSnapshot("data.json");
+    }
+  } else {
+    state.snapshot = await fetchSnapshot("data.json");
+  }
   var data = state.snapshot;
   state.box = data.box;
   state.user = data.user;
@@ -662,6 +677,12 @@ async function loadSnapshotData() {
   state.updatedAt = data.updated_at || Date.now();
 }
 async function loadData() {
+  if (IS_FREY_BOX) {
+    await loadSnapshotData();
+    state.usingSnapshot = true;
+    computeStats();
+    return;
+  }
   try {
     await loadLive();
     state.usingSnapshot = false;
@@ -824,8 +845,13 @@ async function submitAsk() {
   var question = input.value.trim();
   if (question.length < 2) { toast("提问内容太少了哦～", true); return; }
   if (state.usingSnapshot) {
-    window.open("https://qntwx.cn/" + URL_CODE + "#/pages/1/ask?url_code=" + URL_CODE, "_blank");
-    toast("已为你打开提问页");
+    if (IS_FREY_BOX) {
+      window.open("https://qntwx.cn/Frey0519", "_blank", "noopener,noreferrer");
+      toast("已打开原站，请点击「匿名问我」");
+    } else {
+      window.open("https://qntwx.cn/" + URL_CODE + "#/pages/1/ask?url_code=" + URL_CODE, "_blank", "noopener,noreferrer");
+      toast("已为你打开提问页");
+    }
     return;
   }
   var btn = $("btnAsk");
