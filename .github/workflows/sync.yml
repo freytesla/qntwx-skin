@@ -1,11 +1,6 @@
 ﻿name: sync-questions
 on:
-  schedule:
-    - cron: "*/10 * * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ["sync.mjs", ".github/workflows/sync.yml"]
 permissions:
   contents: write
 concurrency:
