@@ -1,6 +1,9 @@
 ﻿name: sync-questions
 on:
   workflow_dispatch:
+  push:
+    branches: [main, fix/browser-question-sync]
+    paths: [sync.mjs]
 permissions:
   contents: write
 concurrency:
@@ -9,16 +12,22 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+      - name: Install browser
+        run: |
+          npm install --no-save --no-package-lock playwright@1.65.1
+          npx playwright install --with-deps chromium
       - name: Run sync
         run: node sync.mjs
         env:
-          URL_CODE: SLPC5S
+          URL_CODE: Frey0519
       - name: Commit and push
+        if: github.ref == 'refs/heads/main'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
